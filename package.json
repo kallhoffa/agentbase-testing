@@ -29,7 +29,7 @@
   "dependencies": {
     "@sentry/react": "^10.40.0",
     "firebase": "^11.0.1",
-    "lucide-react": "^0.454.0",
+    "lucide-react": "^1.85.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4"
   },
