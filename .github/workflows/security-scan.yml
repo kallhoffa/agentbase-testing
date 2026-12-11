@@ -1,0 +1,235 @@
+name: Security Scan
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL Analysis
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: javascript-typescript
+          config-file: .github/codeql-config.yml
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+
+  codeql-actions:
+    name: CodeQL Actions Analysis
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Initialize CodeQL (Actions)
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: actions
+
+      - name: Perform CodeQL Analysis (Actions)
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:actions
+
+  dependency-review:
+    name: Dependency Review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Dependency Review
+        uses: actions/dependency-review-action@72eb03d02c7872a771aacd928f3123ac62ad6d3a # v4.1.3
+        with:
+          fail-on-severity: high
+
+  scorecard:
+    name: OpenSSF Scorecard
+    # Scorecard analyzes the repo as published from the default branch; it
+    # errors on feature-branch pushes ("cannot find default branch state").
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      id-token: write
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run OpenSSF Scorecard
+        uses: ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e # v2.5.0
+        with:
+          results_file: scorecard-results.sarif
+          results_format: sarif
+          publish_results: true
+
+      - name: Upload Scorecard SARIF
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: scorecard-results.sarif
+          category: scorecard
+
+  semgrep:
+    name: Semgrep SAST
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run repo Semgrep ratchet rules
+        run: >-
+          docker run --rm -v "${{ github.workspace }}:/src" --workdir /src
+          semgrep/semgrep:1.188.0
+          semgrep --config=.semgrep/ --error --metrics=off .
+
+      - name: Run Semgrep community rules (SARIF)
+        continue-on-error: true
+        run: >-
+          docker run --rm -v "${{ github.workspace }}:/src" --workdir /src
+          semgrep/semgrep:1.188.0
+          semgrep --config=p/security-audit --config=p/typescript --config=p/react
+          --metrics=off --sarif --output=semgrep-community.sarif .
+
+      - name: Upload Semgrep SARIF
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: always() && hashFiles('semgrep-community.sarif') != ''
+        with:
+          sarif_file: semgrep-community.sarif
+          category: semgrep
+
+  trivy:
+    name: Trivy Config & Secrets Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run Trivy scan
+        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # v0.33.1 (pinned: no floating branches)
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: config,secret
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+
+  shellcheck:
+    name: ShellCheck (Bash Security & Quoting)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run ShellCheck on startup and repo scripts
+        run: >-
+          shellcheck -S warning
+          shared/startup-script.sh
+          scripts/*.sh
+          functions/budget-killswitch/deploy.sh
+
+  grep-guard:
+    name: Grep Guard (Raw Firestore Check)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Docs rot silently: a renamed file leaves every reference to it pointing
+      # at nothing. Run before the other guards so the cheapest check fails first.
+      - name: Check documentation references resolve
+        run: node scripts/check-doc-links.js .
+
+      - name: Check for raw Firestore writes outside guardrails
+        run: |
+          BAD_FILES=$(grep -rn '\bsetDoc\|updateDoc\|addDoc\|deleteDoc\b' src/ \
+            --include='*.{js,jsx,ts,tsx}' \
+            --exclude-dir=node_modules \
+            --exclude-dir=build \
+            | grep -v 'src/guardrails/safe-firestore' \
+            | grep -v 'src/_tests_/firestore-rules' \
+            || true)
+          if [ -n "$BAD_FILES" ]; then
+            echo "ERROR: Raw Firestore write methods found outside guardrails:"
+            echo "$BAD_FILES"
+            exit 1
+          fi
+          echo "No raw Firestore writes outside guardrails."
+
+      - name: Check for inline secrets in startup scripts
+        run: |
+          BAD_LINES=$(grep -rn 'Environment="[A-Z_]*=\$' shared/startup-script.sh \
+            cli/src/lib/startup-script.sh 2>/dev/null || true)
+          if [ -n "$BAD_LINES" ]; then
+            echo "ERROR: Environment= with inline variable expansion found:"
+            echo "$BAD_LINES"
+            echo "Use EnvironmentFile= with chmod 600 instead."
+            exit 1
+          fi
+          echo "No inline secrets in startup scripts."
+
+  npm-audit:
+    name: npm Audit (Dependencies)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit web app dependencies
+        run: npm audit --audit-level=high
+
+      - name: Audit CLI dependencies
+        run: |
+          cd cli && npm ci && npm audit --audit-level=high
