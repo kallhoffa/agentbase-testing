@@ -1,0 +1,44 @@
+# CODEOWNERS — SecureAgentBase
+#
+# These paths require review from the repository owner before merge.
+# NOTE: CODEOWNERS only has teeth when branch protection requires
+# "Require review from Code Owners" — see LIFECYCLE.md.
+#
+# Default: whole repo
+* @kallhoffa
+
+# CI/CD — a merged change here runs with repository write/id-token scope
+.github/workflows/ @kallhoffa
+.github/dependabot.yml @kallhoffa
+
+# Firestore security rules + deploy config
+firestore.rules @kallhoffa
+firestore.indexes.json @kallhoffa
+firebase.json @kallhoffa
+.firebaserc @kallhoffa
+
+# Supply chain — lockfiles, npm config, publish provenance
+package.json @kallhoffa
+package-lock.json @kallhoffa
+.npmrc @kallhoffa
+cli/package.json @kallhoffa
+cli/package-lock.json @kallhoffa
+
+# VM startup script — receives GitHub PAT / Discord token via GCP Secret Manager
+# (metadata carries only non-sensitive config)
+shared/startup-script.sh @kallhoffa
+
+# Security policy + SAST rule source
+SECURITY.md @kallhoffa
+.semgrep/ @kallhoffa
+
+# Security gate assets — the auditor rubric, the auditor itself, and the
+# pre-push hook must only change through owner-reviewed PRs (an agent must
+# not be able to weaken its own gate).
+docs/security-invariants.md @kallhoffa
+.opencode/agent/security-auditor.md @kallhoffa
+.opencode/skills/security-audit/ @kallhoffa
+.opencode/command/security-audit.md @kallhoffa
+scripts/pre-push.sh @kallhoffa
+scripts/secret-patterns.txt @kallhoffa
+.semgrep/appsec-ratchet.yml @kallhoffa
