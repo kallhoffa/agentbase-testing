@@ -1,0 +1,458 @@
+name: Deploy to Production
+
+on:
+  # NOTE: 'published' fires exactly once per release publish. Do NOT add
+  # 'released' — both fire on the same event and produce TWO gate runs
+  # (concurrency queues the second, causing a duplicate prod deploy + npm
+  # publish ~35 min later). Use workflow_dispatch to re-trigger after a
+  # failed/cancelled run instead.
+  release:
+    types: [published]
+  workflow_dispatch:
+
+# Shared with firebase-deploy-staging.yml on purpose: BOTH workflows run the
+# staging e2e rig, which uses one mutable staging Firebase project, one e2e GCP
+# project, the fixed VM name `secureagent-manager`, and the shared GitHub repo
+# `kallhoffa/agentbase-testing`. Two runs in parallel make them fight over those
+# resources (duplicate-deploy 409s, VM deleted mid-run, repo re-initialized).
+# Queue instead of cancelling: cancel-in-progress must stay false here because
+# this group also guards the production promote job — a newer push must never
+# abort a production deploy.
+concurrency:
+  group: secureagentbase-e2e
+  cancel-in-progress: false
+
+jobs:
+  staging-gate:
+    name: Staging E2E Gate
+    # Fork semantics (audit findings, two rounds): the gate drives the
+    # repo owner's test project via E2E_* vars/secrets, which forks don't
+    # have — forks skip when the variable is unset. On the CANONICAL repo
+    # the gate always runs and fails closed if the variable is missing
+    # (below): a release must never promote without the staging tests.
+    if: github.repository == 'kallhoffa/SecureAgentBase' || vars.E2E_GCP_PROJECT_ID != ''
+    # Pinned: ubuntu-latest moved to 26.04, where Playwright cannot install
+    # Chromium ("Playwright does not support chromium on ubuntu26.04-x64").
+    runs-on: ubuntu-24.04
+    environment: staging
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require e2e project variable (fail closed on misconfig)
+        # Only the canonical repo can set this variable; a missing value
+        # there is a misconfiguration that would silently skip the e2e
+        # gate. Forks never reach this step (the job-level if skips them).
+        if: github.repository == 'kallhoffa/SecureAgentBase'
+        run: |
+          if [ -z "${{ vars.E2E_GCP_PROJECT_ID }}" ]; then
+            echo "::error::E2E_GCP_PROJECT_ID is unset on the canonical repo — refusing to deploy without the staging e2e gate."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run unit tests with coverage
+        run: npm run test:ci
+
+      - name: Install Firebase CLI (committed lockfile)
+        # Lockfile install (audit round 11): global installs and npx resolve
+        # transitive deps from the registry at install time; npm ci against
+        # scripts/ci-tools/package-lock.json installs integrity-verified
+        # versions only (tar pinned via override after the node-tar advisory
+        # chain). The locked LOCAL binary is invoked below — never npx
+        # package resolution.
+        run: npm ci --ignore-scripts --prefix scripts/ci-tools
+
+      - name: Enable required APIs, pre-provision e2e bindings, revoke legacy grants (enforced)
+        env:
+          E2E_SA_KEY: ${{ secrets.E2E_SA_KEY }}
+          E2E_GCP_PROJECT_ID: ${{ vars.E2E_GCP_PROJECT_ID }}
+          E2E_FIREBASE_PRODUCTION_PROJECT_ID: ${{ vars.E2E_FIREBASE_PRODUCTION_PROJECT_ID || 'agentbase-test-production' }}
+          GH_REPOSITORY_OWNER: ${{ github.repository_owner }}
+          E2E_GITHUB_REPO: ${{ vars.E2E_GITHUB_REPO || 'agentbase-testing' }}
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          FIREBASE_PROJECT_ID_STAGING: ${{ vars.FIREBASE_PROJECT_ID_STAGING }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GCP_SA_STAGING: ${{ vars.GCP_SA_STAGING }}
+        run: bash scripts/e2e-bootstrap-release.sh
+
+      - name: Use default hosting site for staging
+        run: jq 'del(.hosting.site)' firebase.json > firebase.tmp.json && mv firebase.tmp.json firebase.json
+
+      - name: Authenticate to GCP (OIDC)
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_STAGING }}
+
+      - name: Build (staging)
+        run: npm run build
+        env:
+          VITE_APP_ENV: staging
+          VITE_FIREBASE_API_KEY_STAGING: ${{ vars.FIREBASE_API_KEY_STAGING }}
+          VITE_FIREBASE_AUTH_DOMAIN_STAGING: ${{ vars.FIREBASE_AUTH_DOMAIN_STAGING }}
+          VITE_FIREBASE_PROJECT_ID_STAGING: ${{ vars.FIREBASE_PROJECT_ID_STAGING }}
+          VITE_FIREBASE_STORAGE_BUCKET_STAGING: ${{ vars.FIREBASE_STORAGE_BUCKET_STAGING }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID_STAGING: ${{ vars.FIREBASE_MESSAGING_SENDER_ID_STAGING }}
+          VITE_FIREBASE_APP_ID_STAGING: ${{ vars.FIREBASE_APP_ID_STAGING }}
+          VITE_FIREBASE_MEASUREMENT_ID_STAGING: ${{ vars.FIREBASE_MEASUREMENT_ID_STAGING }}
+          VITE_FIREBASE_APP_CHECK_SITE_KEY_STAGING: ${{ vars.FIREBASE_APP_CHECK_SITE_KEY_STAGING }}
+          VITE_GCP_CLIENT_ID: ${{ vars.GCP_CLIENT_ID_STAGING }}
+          VITE_APP_VERSION: ${{ github.ref_name }}
+          VITE_APP_MODE: ${{ vars.VITE_APP_MODE }}
+          VITE_APP_NAME: ${{ vars.VITE_APP_NAME }}
+          VITE_E2E: 'true'
+
+      - name: Install Playwright browsers
+        run: ./node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Deploy to Firebase Staging
+        run: scripts/ci-tools/node_modules/.bin/firebase deploy --only hosting,firestore --project ${{ vars.FIREBASE_PROJECT_ID_STAGING }} # locked local binary
+
+      - name: Wait for Staging Deploy
+        run: |
+          URL="https://${{ vars.FIREBASE_PROJECT_ID_STAGING }}.web.app"
+          echo "Waiting for $URL to be reachable..."
+          for i in $(seq 1 30); do
+            if curl -sf -o /dev/null "$URL" 2>/dev/null; then
+              echo "Site is up!"
+              exit 0
+            fi
+            echo "Waiting... attempt $i"
+            sleep 5
+          done
+          echo "Site did not become reachable within 150 seconds"
+          exit 1
+
+      - name: Enable Firebase Auth and create test user
+        env:
+          E2E_TEST_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
+        run: |
+          TOKEN=$(gcloud auth print-access-token 2>/dev/null)
+          if [ -n "$TOKEN" ]; then echo "::add-mask::$TOKEN"; fi
+          PROJECT=${{ vars.FIREBASE_PROJECT_ID_STAGING }}
+          EMAIL="e2e@${PROJECT}.iam.gserviceaccount.com"
+          PASSWORD="$E2E_TEST_PASSWORD"
+
+          echo "=== Enabling email/password auth for ${PROJECT} ==="
+          curl -s -X PATCH \
+            "https://identitytoolkit.googleapis.com/v2/projects/${PROJECT}/config?updateMask=signIn.email.enabled,signIn.email.passwordRequired" \
+            -H "Authorization: Bearer ${TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{"signIn":{"email":{"enabled":true,"passwordRequired":true}}}'
+
+          echo "=== Creating test user via public signUp API ==="
+          RESP=$(curl -s -X POST \
+            "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${{ vars.FIREBASE_API_KEY_STAGING }}" \
+            -H "Content-Type: application/json" \
+            -d "{\"email\":\"${EMAIL}\",\"password\":\"${PASSWORD}\",\"returnSecureToken\":true}")
+          USER_ID=$(echo "$RESP" | jq -r '.localId // empty')
+          echo "Test user UID: ${USER_ID:-unknown}"
+
+      - name: Run Smoke Tests on Staging
+        run: ./node_modules/.bin/playwright test e2e/smoke.spec.js --retries=2
+        env:
+          TEST_URL: https://${{ vars.FIREBASE_PROJECT_ID_STAGING }}.web.app
+          E2E_TEST_EMAIL: e2e@${{ vars.FIREBASE_PROJECT_ID_STAGING }}.iam.gserviceaccount.com
+          E2E_TEST_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
+          E2E_FIREBASE_API_KEY: ${{ vars.FIREBASE_API_KEY_STAGING }}
+
+      - name: Compute e2e WIF provider (dedicated, ref-restricted)
+        run: |
+          PROVIDER="${{ vars.GCP_WIF_PROVIDER }}"
+          echo "provider=${PROVIDER%/providers/*}/providers/e2e-runner-provider" >> "$GITHUB_OUTPUT"
+        id: e2e-wif
+
+      - name: Authenticate to GCP as the e2e identity (OIDC, ref-restricted provider)
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          # Dedicated ref-restricted provider (audit round 16) — not the
+          # broad github-provider whose repository-wide principalSet any
+          # branch workflow could use.
+          workload_identity_provider: ${{ steps.e2e-wif.outputs.provider }}
+          service_account: e2e-test-runner@${{ vars.E2E_GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+      - name: Verify e2e identity runtime roles (pre-provisioned by bootstrap)
+        # Runs AFTER authenticating as the e2e identity (read-only
+        # securityReviewer can read the policy; the staging deploy SA
+        # cannot). Verifies the bootstrap pre-provisioning and the identity
+        # split — never calls add-iam-policy-binding.
+        run: |
+          set -euo pipefail
+          PROJECT="${{ vars.E2E_GCP_PROJECT_ID }}"
+          E2E_SA_ADDR="e2e-test-runner@${PROJECT}.iam.gserviceaccount.com"
+          DEPLOY_SA="${{ vars.GCP_SA_STAGING }}"
+
+          POLICY=$(gcloud projects get-iam-policy "$PROJECT" --format=json)
+          echo "$POLICY" | jq empty
+
+          # EVERY allowlisted role must actually be present (audit round 15):
+          # a failed bootstrap grant must never read as verified.
+          E2E_ALLOWED='roles/iam.securityReviewer roles/firebase.viewer roles/serviceusage.serviceUsageAdmin roles/billing.projectManager roles/secretmanager.admin roles/browser roles/iam.workloadIdentityPoolViewer roles/compute.admin'
+          for role in $E2E_ALLOWED; do
+            echo "$POLICY" | jq -e --arg e2e "serviceAccount:${E2E_SA_ADDR}" --arg role "$role" \
+              '(.bindings[]? | select(.role == $role and ((.members // []) | any(. == $e2e)))) != null' >/dev/null || {
+              echo "::error::${role} missing for the e2e identity — bootstrap pre-provisioning drifted."
+              exit 1
+            }
+          done
+
+          # SA-scoped serviceAccountUser on secureagent-runtime (VM attach)
+          SAPOL=$(gcloud iam service-accounts get-iam-policy "secureagent-runtime@${PROJECT}.iam.gserviceaccount.com" --project "$PROJECT" --format=json)
+          echo "$SAPOL" | jq empty
+          echo "$SAPOL" | jq -e --arg e2e "serviceAccount:${E2E_SA_ADDR}" \
+            '(.bindings[]? | select(.role == "roles/iam.serviceAccountUser" and ((.members // []) | any(. == $e2e)))) != null' >/dev/null || {
+            echo "::error::SA-scoped serviceAccountUser missing on secureagent-runtime for the e2e identity — bootstrap pre-provisioning drifted."
+            exit 1
+          }
+
+          # Identity split: the staging deploy SA must hold NOTHING on the
+          # E2E project.
+          echo "$POLICY" | jq -e --arg deploy "serviceAccount:${DEPLOY_SA}" \
+            '([.bindings[]? | select((.members // []) | any(. == $deploy))] | length) == 0' >/dev/null || {
+            echo "::error::the staging deploy SA still holds roles on the E2E project — remove them in GCP IAM."
+            exit 1
+          }
+          echo "E2E identity runtime roles verified (read-only checks; identity split holds)."
+
+      - name: Generate e2e GCP token (ambient e2e identity)
+        id: gen-e2e-token
+        run: |
+          if [ -n "${{ vars.E2E_GCP_PROJECT_ID }}" ]; then
+            TOKEN=$(gcloud auth print-access-token 2>/dev/null || echo "")
+            if [ -n "$TOKEN" ]; then
+              echo "::add-mask::$TOKEN"
+            fi
+            echo "token=$TOKEN" >> $GITHUB_OUTPUT
+          else
+            echo "token=" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Remove leftover e2e Discord channels (pre-flight)
+        # kimaki's `project add` on the e2e VM creates #<project> channels in
+        # the guild; crashed runs leave them behind. Best-effort: only removes
+        # text channels named exactly E2E_PROJECT_NAME.
+        if: vars.E2E_GCP_PROJECT_ID != ''
+        continue-on-error: true
+        run: bash scripts/e2e-discord-cleanup.sh
+        env:
+          E2E_DISCORD_BOT_TOKEN: ${{ secrets.E2E_DISCORD_BOT_TOKEN }}
+          E2E_DISCORD_GUILD_ID: ${{ vars.E2E_DISCORD_GUILD_ID }}
+          E2E_PROJECT_NAME: 'agentbase-testing'
+
+      - name: Run Full E2E Tests on Staging
+        run: ./node_modules/.bin/playwright test --retries=2
+        env:
+          TEST_URL: https://${{ vars.FIREBASE_PROJECT_ID_STAGING }}.web.app
+          E2E_GCP_TOKEN: ${{ steps.gen-e2e-token.outputs.token }}
+          E2E_GCP_PROJECT_ID: ${{ vars.E2E_GCP_PROJECT_ID }}
+          E2E_FULL: 'true'
+          E2E_FIREBASE_API_KEY: ${{ vars.FIREBASE_API_KEY_STAGING }}
+          E2E_TEST_EMAIL: e2e@agentbase-staging.iam.gserviceaccount.com
+          E2E_TEST_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
+          E2E_GITHUB_PAT: ${{ secrets.E2E_GITHUB_PAT }}
+          E2E_DISCORD_TOKEN: ${{ secrets.E2E_DISCORD_BOT_TOKEN }}
+          E2E_DISCORD_BOT_ADDED: 'true'
+          E2E_APP_MODE: 'true'
+          E2E_PROJECT_NAME: 'agentbase-testing'
+          E2E_GITHUB_OWNER: 'kallhoffa'
+          E2E_FIREBASE_STAGING_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID_STAGING }}
+          E2E_FIREBASE_PRODUCTION_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID_PRODUCTION }}
+
+      - name: Build CLI
+        run: |
+          cd cli && npm ci --ignore-scripts && npm run build && npm pack
+          ls -la *.tgz
+
+      - name: Run CLI E2E Tests
+        run: |
+          CLI_PKG=$(ls cli/secureagentbase-*.tgz)
+          echo "CLI package: $CLI_PKG"
+          CLI_PACKAGE="$CLI_PKG" node tests/e2e/cli.spec.mjs
+        env:
+          GCP_PROJECT_ID: ${{ vars.E2E_GCP_PROJECT_ID }}
+          E2E_GITHUB_PAT: ${{ secrets.E2E_GITHUB_PAT }}
+          E2E_GITHUB_OWNER: 'kallhoffa'
+          E2E_GITHUB_REPO: 'agentbase-testing'
+          E2E_DISCORD_TOKEN: ${{ secrets.E2E_DISCORD_BOT_TOKEN }}
+          E2E_FULL: 'true'
+          # Optional override so init can link a specific billing account. Only
+          # needed for a project whose billing is NOT already attached; normally
+          # it is, and init short-circuits on isBillingEnabled.
+          BILLING_ACCOUNT: ${{ vars.BILLING_ACCOUNT }}
+
+      - name: Remove e2e Discord channels (teardown)
+        # Runs even when a test failed (always()) so channels created by a
+        # partial run are still cleaned up.
+        if: always() && vars.E2E_GCP_PROJECT_ID != ''
+        continue-on-error: true
+        run: bash scripts/e2e-discord-cleanup.sh
+        env:
+          E2E_DISCORD_BOT_TOKEN: ${{ secrets.E2E_DISCORD_BOT_TOKEN }}
+          E2E_DISCORD_GUILD_ID: ${{ vars.E2E_DISCORD_GUILD_ID }}
+          E2E_PROJECT_NAME: 'agentbase-testing'
+
+  production-promote:
+    name: Deploy to Production
+    needs: staging-gate
+    # Fork semantics made explicit (audit finding): promote only when the
+    # gate SUCCEEDED, or when the gate skipped for the one legitimate
+    # reason — the e2e project variable is unset (fork release). On the
+    # owner repository (var always set) a failed or cancelled gate blocks
+    # production promotion.
+    if: >-
+      always() && (
+        needs.staging-gate.result == 'success' ||
+        (needs.staging-gate.result == 'skipped' && vars.E2E_GCP_PROJECT_ID == '')
+      )
+    # Pinned: ubuntu-latest moved to 26.04, where Playwright cannot install
+    # Chromium ("Playwright does not support chromium on ubuntu26.04-x64").
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install Firebase CLI (committed lockfile)
+        # Lockfile install (audit round 11): global installs and npx resolve
+        # transitive deps from the registry at install time; npm ci against
+        # scripts/ci-tools/package-lock.json installs integrity-verified
+        # versions only (tar pinned via override after the node-tar advisory
+        # chain). The locked LOCAL binary is invoked below — never npx
+        # package resolution.
+        run: npm ci --ignore-scripts --prefix scripts/ci-tools
+
+      - name: Authenticate to GCP (OIDC)
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_PRODUCTION }}
+
+      - name: Build (production)
+        run: npm run build
+        env:
+          VITE_APP_ENV: production
+          VITE_FIREBASE_API_KEY_PRODUCTION: ${{ vars.FIREBASE_API_KEY_PRODUCTION }}
+          VITE_FIREBASE_AUTH_DOMAIN_PRODUCTION: ${{ vars.FIREBASE_AUTH_DOMAIN_PRODUCTION }}
+          VITE_FIREBASE_PROJECT_ID_PRODUCTION: ${{ vars.FIREBASE_PROJECT_ID_PRODUCTION }}
+          VITE_FIREBASE_STORAGE_BUCKET_PRODUCTION: ${{ vars.FIREBASE_STORAGE_BUCKET_PRODUCTION }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID_PRODUCTION: ${{ vars.FIREBASE_MESSAGING_SENDER_ID_PRODUCTION }}
+          VITE_FIREBASE_APP_ID_PRODUCTION: ${{ vars.FIREBASE_APP_ID_PRODUCTION }}
+          VITE_FIREBASE_MEASUREMENT_ID_PRODUCTION: ${{ vars.FIREBASE_MEASUREMENT_ID_PRODUCTION }}
+          VITE_FIREBASE_APP_CHECK_SITE_KEY_PRODUCTION: ${{ vars.FIREBASE_APP_CHECK_SITE_KEY_PRODUCTION }}
+          VITE_GCP_CLIENT_ID: ${{ vars.GCP_CLIENT_ID_PRODUCTION }}
+          VITE_APP_VERSION: ${{ github.ref_name }}
+          VITE_APP_MODE: ${{ vars.VITE_APP_MODE }}
+          VITE_APP_NAME: ${{ vars.VITE_APP_NAME }}
+
+      - name: Install Playwright browsers
+        run: ./node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Deploy to Firebase
+        run: scripts/ci-tools/node_modules/.bin/firebase deploy --only hosting,firestore --project ${{ vars.FIREBASE_PROJECT_ID_PRODUCTION }} # locked local binary (audit round 11)
+
+      - name: Wait for Production Deploy
+        run: |
+          URL="https://${{ vars.PRODUCTION_URL }}"
+          echo "Waiting for $URL to be reachable..."
+          for i in $(seq 1 30); do
+            if curl -sf -o /dev/null "$URL" 2>/dev/null; then
+              echo "Site is up!"
+              exit 0
+            fi
+            echo "Waiting... attempt $i"
+            sleep 5
+          done
+          echo "Site did not become reachable within 150 seconds"
+          exit 1
+
+      - name: Run Smoke Tests on Production
+        run: ./node_modules/.bin/playwright test e2e/smoke.spec.js --retries=2
+        env:
+          TEST_URL: https://${{ vars.PRODUCTION_URL }}
+
+      - name: Upload logs on failure
+        if: failure()
+        run: |
+          echo "## Deployment Failed" >> $GITHUB_STEP_SUMMARY
+          echo "Check the logs above for errors." >> $GITHUB_STEP_SUMMARY
+
+  publish-npm:
+    name: Publish CLI to npm
+    needs: production-promote
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js (v6 required for npm Trusted Publishing / OIDC)
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0 (pinned — invariant §11)
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - name: Install latest npm (OIDC requires npm CLI 11.5.1+)
+        run: npm install -g npm@11.21.3 # pinned exact (audit round 11: no lockfile needed — npm ships bundledDependencies inside its own registry-integrity-verified tarball; nothing resolves post-install)
+
+      - name: Install CLI dependencies
+        run: cd cli && npm ci --ignore-scripts
+
+      - name: Set CLI version from git tag (prevents version drift)
+        run: cd cli && npm version ${{ github.ref_name }} --no-git-tag-version --allow-same-version
+
+      - name: Publish to npm (Trusted Publishing via OIDC, no token)
+        run: cd cli && npm publish --provenance
+
+      # The gate e2e tests the LOCAL `npm pack` tarball, so the artifact that
+      # actually reaches users is never executed. Fetch the published version
+      # and run it to prove the package installs and its bin resolves.
+      - name: Verify published npm package
+        run: |
+          set -euo pipefail
+          # github.ref_name is the tag, which carries a leading "v" that semver
+          # does not. Compare against the bare version or every release fails.
+          VERSION="${{ github.ref_name }}"
+          SEMVER="${VERSION#v}"
+          echo "Verifying secureagentbase@${SEMVER} on the npm registry..."
+          # npm can take a few minutes to serve a just-published version, so
+          # retry rather than failing the release on registry propagation.
+          for attempt in $(seq 1 20); do
+            OUT=$(npx --yes "secureagentbase@${SEMVER}" --version 2>/dev/null || true)
+            if [ -n "$OUT" ]; then
+              echo "secureagentbase@${SEMVER} reports version: ${OUT}"
+              if [ "$OUT" != "$SEMVER" ]; then
+                echo "::error::published --version is ${OUT} but the tag is ${VERSION}"
+                exit 1
+              fi
+              echo "Published package verified."
+              exit 0
+            fi
+            echo "attempt ${attempt}: not yet available on the registry, waiting 30s..."
+            sleep 30
+          done
+          echo "::error::secureagentbase@${SEMVER} never became available on npm"
+          exit 1
